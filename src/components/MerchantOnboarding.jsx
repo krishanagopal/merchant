@@ -174,15 +174,25 @@ export default function MerchantOnboarding() {
 
   const handleMobileChange = (e) => {
     let val = e.target.value;
-    let digits = val.replace(/\D/g, '');
-    if (digits.startsWith('91') && digits.length > 10) {
+    // Strip leading country code / prefix if present in the raw input value
+    let raw = val.replace(/^(\+91|\+9|\+)\s*/, '');
+    let digits = raw.replace(/\D/g, '');
+
+    // If user pasted 12 digits starting with 91 (e.g. 919876543210), strip the country code 91
+    if (digits.length > 10 && digits.startsWith('91')) {
       digits = digits.slice(2);
     }
+    // If user pasted 11 digits starting with 0 (e.g. 09876543210), strip leading 0
+    if (digits.length > 10 && digits.startsWith('0')) {
+      digits = digits.slice(1);
+    }
+
     digits = digits.slice(0, 10);
     const formatted = digits ? `+91 ${digits}` : '';
     setFormData((prev) => ({ ...prev, mobileNumber: formatted }));
     setValidationError('');
-    if (digits.length > 0) {
+
+    if (digits.length === 10) {
       setFieldErrors((prev) => ({ ...prev, mobileNumber: validateMobile(formatted) }));
     } else {
       setFieldErrors((prev) => ({ ...prev, mobileNumber: null }));
