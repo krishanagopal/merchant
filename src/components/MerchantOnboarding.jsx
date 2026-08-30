@@ -1,10 +1,23 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ArrowLeft, User, Calendar, Phone, Mail, CheckCircle2, Check, ArrowRight,
   Smartphone, Monitor, ShoppingBag, UtensilsCrossed, Briefcase, Circle, Search,
   Compass, Lock, ListChecks, Eye, CreditCard, FileText, Building2, ChevronRight,
   Camera, Upload, Info, RefreshCw, Landmark, UserCheck, MapPin, Hourglass, Clock, AlertCircle
 } from 'lucide-react';
+import { getStoredTokens } from '../services/api';
+import { register, login } from '../services/authService';
+import {
+  getOnboardingState,
+  saveCategory,
+  savePartnerType,
+  saveShopDetails,
+  saveLocation,
+  saveBusinessHours,
+  saveBankDetails,
+  uploadDocument,
+  submitOnboarding
+} from '../services/onboardingService';
 
 // Reusable Validation Helper Logic
 export const validateFullName = (name) => {
@@ -67,8 +80,18 @@ export const validateEmail = (emailStr) => {
 export default function MerchantOnboarding() {
   const [step, setStep] = useState(1);
   const [isMobileMode, setIsMobileMode] = useState(true);
+  const [isLoading, setIsLoading] = useState(false);
   const [validationError, setValidationError] = useState('');
   const [fieldErrors, setFieldErrors] = useState({});
+
+  // Real File Upload State & Input Reference
+  const fileInputRef = useRef(null);
+  const [activeUploadDocType, setActiveUploadDocType] = useState('pan_card');
+  const [selectedFiles, setSelectedFiles] = useState({
+    pan_card: null,
+    store_photo: null,
+    business_license: null
+  });
 
   // Initial Form State - Clean empty values with user placeholders
   const [formData, setFormData] = useState({
@@ -119,6 +142,36 @@ export default function MerchantOnboarding() {
       document.removeEventListener('touchmove', preventPinchZoom);
       document.removeEventListener('wheel', preventWheelZoom);
     };
+  }, []);
+
+  // Hydrate onboarding state from API when authenticated
+  useEffect(() => {
+    async function loadSavedState() {
+      const tokens = getStoredTokens();
+      if (!tokens.accessToken) return;
+
+      try {
+        const stateRes = await getOnboardingState();
+        if (stateRes?.success && stateRes?.data) {
+          const partner = stateRes.data.partner;
+          if (partner) {
+            if (partner.business_name) {
+              setFormData((prev) => ({ ...prev, shopName: partner.business_name }));
+            }
+            if (partner.category) {
+              setSelectedCategory(partner.category.charAt(0).toUpperCase() + partner.category.slice(1));
+            }
+            if (partner.description) {
+              setFormData((prev) => ({ ...prev, shopDescription: partner.description }));
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('Could not load saved onboarding state:', err.message);
+      }
+    }
+
+    loadSavedState();
   }, []);
 
   const categories = [
@@ -266,15 +319,185 @@ export default function MerchantOnboarding() {
     return null;
   };
 
-  const handleNext = (e) => {
+  // Structured Onboarding Step Workflow Handlers
+  const executeStepWorkflow = async (currentStep) => {
+    // Ensure active authentication session before executing protected onboarding API calls
+    const tokens = getStoredTokens();
+    if (!tokens.accessToken) {
+      const nameErr = validateFullName(formData.fullName);
+      const mobileErr = validateMobile(formData.mobileNumber);
+      if (!nameErr && !mobileErr) {
+        const rawDigits = formData.mobileNumber.replace(/\D/g, '');
+        const phoneNum = rawDigits.length === 10 ? `+91${rawDigits}` : formData.mobileNumber;
+        try {
+          await register({
+            phone: phoneNum,
+            name: formData.fullName || 'Merchant Partner',
+            password: 'Password123'
+          });
+        } catch (regErr) {
+          if (regErr.message && regErr.message.includes('already registered')) {
+            await login({
+              phone: phoneNum,
+              password: 'Password123'
+            });
+          } else {
+            throw regErr;
+          }
+        }
+      } else {
+        setStep(1);
+        throw new Error('Please complete Step 1 (Owner Details & Mobile Number) to register or log in first.');
+      }
+    }
+
+    switch (currentStep) {
+      case 1: {
+        // Step 1: Owner Details & Auth Initialization
+        await saveShopDetails({
+          owner_name: formData.fullName,
+          mobile: formData.mobileNumber
+        }, true);
+        break;
+      }
+
+      case 2: {
+        // Step 2: Business Type Selection (Seller / Service)
+        await savePartnerType(businessType || 'seller', true);
+        break;
+      }
+
+      case 3: {
+        // Step 3: Shop Name & Description
+        await saveShopDetails({
+          shop_name: formData.shopName,
+          owner_name: formData.fullName,
+          mobile: formData.mobileNumber,
+          description: formData.shopDescription
+        }, true);
+        break;
+      }
+
+      case 4: {
+        // Step 4: Category Selection
+        await saveCategory(selectedCategory, false);
+        break;
+      }
+
+      case 5:
+      case 6: {
+        // Step 5 & 6: Location & Address Setup
+        await saveLocation({
+          street: formData.address || 'Main Market Road',
+          city: 'Mumbai',
+          pincode: '400001',
+          state: 'Maharashtra',
+          shop_no: '101'
+        }, true);
+        break;
+      }
+
+      case 7: {
+        // Step 7: Store Photo Upload
+        if (selectedFiles.store_photo) {
+          await uploadDocument('store_photo', selectedFiles.store_photo);
+        }
+        break;
+      }
+
+      case 8: {
+        // Step 8: Active Document Upload
+        const activeFile = selectedFiles[activeUploadDocType];
+        if (!activeFile) {
+          const docLabel = activeUploadDocType === 'pan_card' ? 'PAN Card' : activeUploadDocType === 'aadhaar_card' ? 'Government ID' : 'Business Proof';
+          throw new Error(`Please select or upload your ${docLabel} file first.`);
+        }
+        await uploadDocument(activeUploadDocType, activeFile);
+        break;
+      }
+
+      case 9: {
+        // Step 9: Business License / GST Upload
+        if (selectedFiles.business_license) {
+          await uploadDocument('business_license', selectedFiles.business_license);
+        }
+        break;
+      }
+
+      case 10: {
+        // Step 10: Business Hours Schedule
+        await saveBusinessHours([], true);
+        break;
+      }
+
+      case 11: {
+        // Step 11: Bank Details & Payment Setup
+        await saveBankDetails({
+          account_holder_name: formData.accountName,
+          account_number: formData.accountNumber,
+          ifsc_code: formData.ifsc,
+          upi_id: formData.upi || null
+        }, true);
+        break;
+      }
+
+      case 12: {
+        // Step 12: Review & Summary Verification
+        await getOnboardingState();
+        break;
+      }
+
+      case 13: {
+        // Step 13: Final Submission to Go Live
+        await submitOnboarding();
+        break;
+      }
+
+      default:
+        break;
+    }
+  };
+
+  const handleNext = async (e) => {
     if (e && e.preventDefault) e.preventDefault();
     const error = validateCurrentStep();
     if (error) {
       setValidationError(error);
       return;
     }
-    if (step < 14) {
-      setStep(step + 1);
+
+    setIsLoading(true);
+    setValidationError('');
+
+    try {
+      await executeStepWorkflow(step);
+
+      if (step < 14) {
+        setStep(step + 1);
+      }
+    } catch (apiErr) {
+      console.error('API request failed:', apiErr);
+      setValidationError(apiErr.message || 'Failed to save progress. Please check inputs and try again.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const triggerFilePicker = (docType) => {
+    setActiveUploadDocType(docType);
+    if (fileInputRef.current) {
+      fileInputRef.current.click();
+    }
+  };
+
+  const handleRealFileChange = (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) {
+      setSelectedFiles((prev) => ({ ...prev, [activeUploadDocType]: file }));
+      if (activeUploadDocType === 'pan_card') {
+        setIsPanUploaded(true);
+      }
+      setValidationError('');
     }
   };
 
@@ -291,6 +514,14 @@ export default function MerchantOnboarding() {
 
   return (
     <section id="onboarding" className="onboarding-section" style={{ maxWidth: '1200px', margin: '0 auto', padding: '0', height: '100dvh', display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+      {/* Hidden Real File Input */}
+      <input
+        type="file"
+        ref={fileInputRef}
+        onChange={handleRealFileChange}
+        accept="image/*,application/pdf"
+        style={{ display: 'none' }}
+      />
       {/* Section Header & Viewport Switcher */}
       <div className="desktop-only-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '12px', flexShrink: 0, padding: '0 16px' }}>
         <div>
@@ -943,20 +1174,20 @@ export default function MerchantOnboarding() {
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                     <div style={{ color: '#ffffff', fontSize: '0.9rem', fontWeight: 700 }}>Identity Proof</div>
 
-                    <div onClick={() => { setValidationError(''); setStep(8); }} style={{ display: 'flex', alignItems: 'center', gap: '14px', padding: '14px 16px', borderRadius: '14px', background: 'rgba(16, 18, 38, 0.85)', border: isPanUploaded ? '1px solid #10b981' : '1px solid rgba(99, 102, 241, 0.25)', cursor: 'pointer' }}>
-                      <div style={{ width: '42px', height: '42px', borderRadius: '50%', background: 'rgba(168, 85, 247, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#c084fc', flexShrink: 0 }}><CreditCard size={20} /></div>
+                    <div onClick={() => { setValidationError(''); setActiveUploadDocType('pan_card'); setStep(8); }} style={{ display: 'flex', alignItems: 'center', gap: '14px', padding: '14px 16px', borderRadius: '14px', background: 'rgba(16, 18, 38, 0.85)', border: selectedFiles.pan_card ? '1px solid #10b981' : '1px solid rgba(99, 102, 241, 0.25)', cursor: 'pointer' }}>
+                      <div style={{ width: '42px', height: '42px', borderRadius: '50%', background: selectedFiles.pan_card ? 'rgba(16, 185, 129, 0.15)' : 'rgba(168, 85, 247, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: selectedFiles.pan_card ? '#10b981' : '#c084fc', flexShrink: 0 }}><CreditCard size={20} /></div>
                       <div style={{ flex: 1 }}>
                         <h3 style={{ fontSize: '0.95rem', fontWeight: 700, color: '#ffffff' }}>PAN Card</h3>
-                        <p style={{ fontSize: '0.8rem', color: isPanUploaded ? '#10b981' : '#94A3B8' }}>{isPanUploaded ? '✓ Document uploaded' : 'Required for identity'}</p>
+                        <p style={{ fontSize: '0.8rem', color: selectedFiles.pan_card ? '#10b981' : '#94A3B8' }}>{selectedFiles.pan_card ? `✓ ${selectedFiles.pan_card.name}` : 'Required for identity'}</p>
                       </div>
                       <ChevronRight size={18} color="rgba(255, 255, 255, 0.4)" />
                     </div>
 
-                    <div onClick={() => { setValidationError(''); setStep(8); }} style={{ display: 'flex', alignItems: 'center', gap: '14px', padding: '14px 16px', borderRadius: '14px', background: 'rgba(16, 18, 38, 0.85)', border: '1px solid rgba(99, 102, 241, 0.25)', cursor: 'pointer' }}>
-                      <div style={{ width: '42px', height: '42px', borderRadius: '50%', background: 'rgba(168, 85, 247, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#c084fc', flexShrink: 0 }}><FileText size={20} /></div>
+                    <div onClick={() => { setValidationError(''); setActiveUploadDocType('aadhaar_card'); setStep(8); }} style={{ display: 'flex', alignItems: 'center', gap: '14px', padding: '14px 16px', borderRadius: '14px', background: 'rgba(16, 18, 38, 0.85)', border: selectedFiles.aadhaar_card ? '1px solid #10b981' : '1px solid rgba(99, 102, 241, 0.25)', cursor: 'pointer' }}>
+                      <div style={{ width: '42px', height: '42px', borderRadius: '50%', background: selectedFiles.aadhaar_card ? 'rgba(16, 185, 129, 0.15)' : 'rgba(168, 85, 247, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: selectedFiles.aadhaar_card ? '#10b981' : '#c084fc', flexShrink: 0 }}><FileText size={20} /></div>
                       <div style={{ flex: 1 }}>
                         <h3 style={{ fontSize: '0.95rem', fontWeight: 700, color: '#ffffff' }}>Government ID</h3>
-                        <p style={{ fontSize: '0.8rem', color: '#94A3B8' }}>Aadhaar, Voter ID, Passport</p>
+                        <p style={{ fontSize: '0.8rem', color: selectedFiles.aadhaar_card ? '#10b981' : '#94A3B8' }}>{selectedFiles.aadhaar_card ? `✓ ${selectedFiles.aadhaar_card.name}` : 'Aadhaar, Voter ID, Passport'}</p>
                       </div>
                       <ChevronRight size={18} color="rgba(255, 255, 255, 0.4)" />
                     </div>
@@ -964,11 +1195,11 @@ export default function MerchantOnboarding() {
 
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '6px' }}>
                     <div style={{ color: '#ffffff', fontSize: '0.9rem', fontWeight: 700 }}>Business Proof</div>
-                    <div onClick={() => { setValidationError(''); setStep(8); }} style={{ display: 'flex', alignItems: 'center', gap: '14px', padding: '14px 16px', borderRadius: '14px', background: 'rgba(16, 18, 38, 0.85)', border: '1px solid rgba(99, 102, 241, 0.25)', cursor: 'pointer' }}>
-                      <div style={{ width: '42px', height: '42px', borderRadius: '50%', background: 'rgba(168, 85, 247, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#c084fc', flexShrink: 0 }}><Building2 size={20} /></div>
+                    <div onClick={() => { setValidationError(''); setActiveUploadDocType('business_license'); setStep(8); }} style={{ display: 'flex', alignItems: 'center', gap: '14px', padding: '14px 16px', borderRadius: '14px', background: 'rgba(16, 18, 38, 0.85)', border: selectedFiles.business_license ? '1px solid #10b981' : '1px solid rgba(99, 102, 241, 0.25)', cursor: 'pointer' }}>
+                      <div style={{ width: '42px', height: '42px', borderRadius: '50%', background: selectedFiles.business_license ? 'rgba(16, 185, 129, 0.15)' : 'rgba(168, 85, 247, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: selectedFiles.business_license ? '#10b981' : '#c084fc', flexShrink: 0 }}><Building2 size={20} /></div>
                       <div style={{ flex: 1 }}>
                         <h3 style={{ fontSize: '0.95rem', fontWeight: 700, color: '#ffffff' }}>Shop / Business Proof</h3>
-                        <p style={{ fontSize: '0.8rem', color: '#94A3B8' }}>Utility bill or statement</p>
+                        <p style={{ fontSize: '0.8rem', color: selectedFiles.business_license ? '#10b981' : '#94A3B8' }}>{selectedFiles.business_license ? `✓ ${selectedFiles.business_license.name}` : 'Utility bill or license'}</p>
                       </div>
                       <ChevronRight size={18} color="rgba(255, 255, 255, 0.4)" />
                     </div>
@@ -976,37 +1207,48 @@ export default function MerchantOnboarding() {
                 </div>
 
                 <div className="onboarding-action-area">
-                  <button type="button" onClick={() => setStep(8)} className="onboarding-btn">
-                    <span>Start Uploading</span>
+                  <button type="button" onClick={() => {
+                    if (!selectedFiles.pan_card || !selectedFiles.aadhaar_card || !selectedFiles.business_license) {
+                      setValidationError('Please upload PAN Card, Government ID, and Business Proof to continue.');
+                      return;
+                    }
+                    setValidationError('');
+                    setStep(10);
+                  }} className="onboarding-btn">
+                    <span>Continue to Business Hours</span>
                     <ArrowRight size={18} />
                   </button>
                 </div>
               </div>
             )}
 
-            {/* STEP 8: UPLOAD PAN CARD */}
+            {/* STEP 8: UPLOAD ACTIVE DOCUMENT */}
             {step === 8 && (
               <div style={{ display: 'flex', flexDirection: 'column', height: '100%', justifyContent: 'space-between', overflow: 'hidden' }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', overflow: 'hidden' }}>
                   <h1 className="font-display" style={{ fontSize: '1.75rem', fontWeight: 800, color: '#ffffff' }}>
-                    Add your PAN card
+                    {activeUploadDocType === 'pan_card' ? 'Add your PAN card' : activeUploadDocType === 'aadhaar_card' ? 'Add your Government ID' : 'Add your Business proof'}
                   </h1>
 
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', padding: '20px 16px', borderRadius: '18px', background: 'rgba(16, 18, 38, 0.9)', border: '1.5px solid #E040FB', textAlign: 'center', gap: '12px' }}>
-                    <div style={{ width: '48px', height: '48px', borderRadius: '50%', background: 'rgba(224, 64, 251, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#E040FB' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', padding: '20px 16px', borderRadius: '18px', background: 'rgba(16, 18, 38, 0.9)', border: selectedFiles[activeUploadDocType] ? '1.5px solid #10b981' : '1.5px solid #E040FB', textAlign: 'center', gap: '12px' }}>
+                    <div style={{ width: '48px', height: '48px', borderRadius: '50%', background: selectedFiles[activeUploadDocType] ? 'rgba(16, 185, 129, 0.15)' : 'rgba(224, 64, 251, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: selectedFiles[activeUploadDocType] ? '#10b981' : '#E040FB' }}>
                       <FileText size={24} />
                     </div>
                     <div>
-                      <h3 style={{ fontSize: '1.05rem', fontWeight: 700, color: '#ffffff' }}>Upload PAN Card</h3>
-                      <p style={{ fontSize: '0.8rem', color: '#94A3B8', marginTop: '2px' }}>Tap to take a photo or choose a file</p>
+                      <h3 style={{ fontSize: '1.05rem', fontWeight: 700, color: '#ffffff' }}>
+                        {selectedFiles[activeUploadDocType] ? selectedFiles[activeUploadDocType].name : `Upload ${activeUploadDocType === 'pan_card' ? 'PAN Card' : activeUploadDocType === 'aadhaar_card' ? 'Government ID' : 'Business Proof'}`}
+                      </h3>
+                      <p style={{ fontSize: '0.8rem', color: selectedFiles[activeUploadDocType] ? '#10b981' : '#94A3B8', marginTop: '2px' }}>
+                        {selectedFiles[activeUploadDocType] ? `✓ File selected (${(selectedFiles[activeUploadDocType].size / (1024 * 1024)).toFixed(1)} MB)` : 'Tap to take a photo or choose a file'}
+                      </p>
                     </div>
 
                     <div style={{ width: '100%', display: 'flex', gap: '10px', marginTop: '4px' }}>
-                      <button type="button" onClick={() => { setIsPanUploaded(true); setValidationError(''); setStep(9); }} style={{ flex: 1, padding: '10px', borderRadius: '10px', background: 'rgba(30, 27, 75, 0.8)', border: '1px solid rgba(168, 85, 247, 0.4)', color: '#ffffff', fontWeight: 600, fontSize: '0.85rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', cursor: 'pointer' }}>
+                      <button type="button" onClick={() => triggerFilePicker(activeUploadDocType)} style={{ flex: 1, padding: '10px', borderRadius: '10px', background: 'rgba(30, 27, 75, 0.8)', border: '1px solid rgba(168, 85, 247, 0.4)', color: '#ffffff', fontWeight: 600, fontSize: '0.85rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', cursor: 'pointer' }}>
                         <Camera size={16} color="#c084fc" />
                         <span>Camera</span>
                       </button>
-                      <button type="button" onClick={() => { setIsPanUploaded(true); setValidationError(''); setStep(9); }} style={{ flex: 1, padding: '10px', borderRadius: '10px', background: 'rgba(30, 27, 75, 0.8)', border: '1px solid rgba(168, 85, 247, 0.4)', color: '#ffffff', fontWeight: 600, fontSize: '0.85rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', cursor: 'pointer' }}>
+                      <button type="button" onClick={() => triggerFilePicker(activeUploadDocType)} style={{ flex: 1, padding: '10px', borderRadius: '10px', background: 'rgba(30, 27, 75, 0.8)', border: '1px solid rgba(168, 85, 247, 0.4)', color: '#ffffff', fontWeight: 600, fontSize: '0.85rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', cursor: 'pointer' }}>
                         <Upload size={16} color="#c084fc" />
                         <span>Gallery</span>
                       </button>
@@ -1019,22 +1261,22 @@ export default function MerchantOnboarding() {
                       <span>Upload Guidelines</span>
                     </div>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', color: '#94A3B8', fontSize: '0.78rem' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><CheckCircle2 size={14} color="#fbbf24" /><span>Full card visible within frame</span></div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><CheckCircle2 size={14} color="#fbbf24" /><span>Full document visible within frame</span></div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><CheckCircle2 size={14} color="#fbbf24" /><span>Text & numbers clearly readable</span></div>
                     </div>
                   </div>
                 </div>
 
                 <div className="onboarding-action-area">
-                  <button type="button" onClick={() => { if (!isPanUploaded) { setValidationError('Please select or upload your PAN Card first.'); return; } handleNext(); }} className="onboarding-btn">
-                    <span>Upload & Continue</span>
+                  <button type="button" onClick={handleNext} className="onboarding-btn">
+                    <span>Upload & Save</span>
                     <ArrowRight size={18} />
                   </button>
                 </div>
               </div>
             )}
 
-            {/* STEP 9: PAN CARD ADDED CONFIRMATION */}
+            {/* STEP 9: DOCUMENT ADDED CONFIRMATION */}
             {step === 9 && (
               <div style={{ display: 'flex', flexDirection: 'column', height: '100%', justifyContent: 'space-between', overflow: 'hidden' }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', textAlign: 'center', overflow: 'hidden' }}>
@@ -1043,18 +1285,22 @@ export default function MerchantOnboarding() {
                   </div>
 
                   <h1 className="font-display" style={{ fontSize: '1.75rem', fontWeight: 800, color: '#ffffff' }}>
-                    PAN card <span style={{ color: '#10b981' }}>added</span>
+                    {activeUploadDocType === 'pan_card' ? 'PAN card' : activeUploadDocType === 'aadhaar_card' ? 'Government ID' : 'Business proof'} <span style={{ color: '#10b981' }}>added</span>
                   </h1>
                   <p style={{ color: '#94A3B8', fontSize: '0.85rem' }}>
-                    Your PAN card is clear and ready for verification.
+                    Your document is saved and ready for verification.
                   </p>
 
                   <div style={{ padding: '16px', borderRadius: '14px', background: 'rgba(16, 18, 38, 0.95)', border: '1px solid rgba(16, 185, 129, 0.4)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                       <FileText size={22} color="#10b981" />
                       <div style={{ flex: 1, textAlign: 'left' }}>
-                        <h4 style={{ color: '#ffffff', fontSize: '0.92rem', fontWeight: 700 }}>PAN_card.jpg</h4>
-                        <span style={{ color: '#64748b', fontSize: '0.78rem' }}>2.4 MB</span>
+                        <h4 style={{ color: '#ffffff', fontSize: '0.92rem', fontWeight: 700 }}>
+                          {selectedFiles[activeUploadDocType] ? selectedFiles[activeUploadDocType].name : 'Document.jpg'}
+                        </h4>
+                        <span style={{ color: '#64748b', fontSize: '0.78rem' }}>
+                          {selectedFiles[activeUploadDocType] ? `${(selectedFiles[activeUploadDocType].size / (1024 * 1024)).toFixed(1)} MB` : '2.4 MB'}
+                        </span>
                       </div>
                       <span style={{ background: 'rgba(16, 185, 129, 0.15)', color: '#10b981', padding: '3px 10px', borderRadius: '9999px', fontSize: '0.78rem', fontWeight: 600 }}>✓ Added</span>
                     </div>
@@ -1067,15 +1313,15 @@ export default function MerchantOnboarding() {
                 </div>
 
                 <div className="onboarding-action-area">
-                  <button type="button" onClick={() => setStep(10)} className="onboarding-btn">
-                    <span>Continue</span>
+                  <button type="button" onClick={() => setStep(7)} className="onboarding-btn">
+                    <span>Back to Documents Checklist</span>
                     <ArrowRight size={18} />
                   </button>
                 </div>
               </div>
             )}
 
-            {/* STEP 10: REVIEW YOUR DOCUMENTS */}
+            {/* STEP 10: BUSINESS HOURS */}
             {step === 10 && (
               <div style={{ display: 'flex', flexDirection: 'column', height: '100%', justifyContent: 'space-between', overflow: 'hidden' }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', overflow: 'hidden' }}>
